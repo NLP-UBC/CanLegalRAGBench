@@ -22,6 +22,13 @@ ragas_answer_eval.py    Ragas judge: groundedness of the generated answer in the
                           precision (claim decomposition + per-claim NLI verdicts)
 ```
 
+**Groundedness is measured against the reference answer, not the retrieved documents.**
+The judge passes the reference answer to Ragas `ResponseGroundedness` as its context, so
+`groundedness_gold` tells you how well the generated answer is supported by the
+human-written answer. It does not tell you whether the answer is faithful to what the
+generator retrieved. To score that as well, see
+[Scoring groundedness in the retrieved context](#scoring-groundedness-in-the-retrieved-context).
+
 ## Setup
 
 Install dependencies from the repository root (`pip install -r ../requirements.txt`; the judge
@@ -63,6 +70,77 @@ json-lines file with `query_text`, `generated_answer`, and `ground_truth_answer`
   (`outputs/manual_eval/`, JSON + Markdown).
 - `--llm-log-jsonl outputs/judge_trace.jsonl` records every judge call (prompt, output,
   and row context) for post-hoc inspection.
+
+## Scoring groundedness in the retrieved context
+
+The pipeline does not do this yet. The context the generator saw is built in
+`generate_answers.py` but never saved, so later steps have nothing to score against.
+To add it, make three changes, one in each script.
+
+**1. Save the context in `generate_answers.py`.** In `main()`, `build_context()` returns
+the exact `context` string that goes into the generator's prompt. Store it next to the
+answer:
+
+```python
+row["answer"] = response.text
+row["answer_context_meta"] = ctx_meta
+row["retrieved_contexts"] = [context]   # new
+```
+
+Ragas expects `retrieved_contexts` to be a list of strings. A one-element list holding
+the full prompt context is the most faithful choice. You can instead store one string
+per document or chunk, but you then have to rebuild the same truncation that
+`build_context()` applied, or you will score the answer against text the generator
+never saw. Check `answer_context_meta.context_mode` (`full_documents`,
+`chunks_and_truncated_docs` or `chunks_only`) to see which case applied.
+
+The context can be up to about 115k tokens per query (`--token-budget`), so this makes
+`query_results.jsonl` much larger. If that is a problem, store only the
+`(doc_id, chunk_idx)` list from `retrieved_chunk_details` and call `build_context()`
+again in step 2 with the same token budget.
+
+**2. Carry it through `prepare_eval_input.py`.** Add the field to each output record:
+
+```python
+out_rows.append({
+    ...
+    "ground_truth_answer": ref,
+    "retrieved_contexts": row.get("retrieved_contexts", []),   # new
+    ...
+})
+```
+
+**3. Score it in `ragas_answer_eval.py`.**
+
+- Add an argument next to `--gold-field`:
+  `parser.add_argument("--context-field", default="retrieved_contexts")`.
+- In `score_row()`, read the list from `row[args.context_field]` and run the existing
+  metric a second time with it as context. Write the result to a new
+  `groundedness_retrieved` field (plus `groundedness_retrieved_error`) so that
+  `groundedness_gold` stays comparable with earlier runs:
+
+  ```python
+  result = await metrics["groundedness"].ascore(
+      response=response,
+      retrieved_contexts=contexts,
+  )
+  ```
+
+- In `summarize()`, add `mean_groundedness_retrieved` and its scored/failed counts,
+  following the pattern used for `factual_precision_gold`.
+- Optionally, in `manual_eval_row()`, add a second `ResponseGroundednessInput` /
+  `_get_judge_rating` block that uses the retrieved context, so `--manual-eval` shows
+  both prompts.
+
+For a claim-level score instead of the whole-answer rating, Ragas `Faithfulness`
+(`ragas.metrics.collections`) takes the same `response` and `retrieved_contexts`.
+It splits the answer into claims and checks each claim against the context, which
+matches how `--also-factual-precision` works against the reference.
+
+**Cost.** Every judge call now includes the retrieved context: up to about 115k input
+tokens per row, compared with a few hundred tokens for a reference answer.
+`ResponseGroundedness` makes two judge calls per row. Run with `--limit` first to
+estimate the cost.
 
 ## Notes
 
